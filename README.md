@@ -1,96 +1,254 @@
-# ResolveAI — Evidence-Grounded Agentic Incident Investigation Platform
+# ResolveAI
 
-ResolveAI is an end-to-end, multi-tenant Applied AI incident investigation platform that correlates hybrid runbook/postmortem retrieval with live read-only telemetry via the official Model Context Protocol (MCP) SDK, enforces deterministic citation verification and prompt-injection/PII guardrails, pauses remediation behind a PostgreSQL-checkpointed Human-in-the-Loop (HITL) approval gate, and benchmarks itself through a reproducible 3-way ablation harness.
+**An evidence-grounded incident investigation platform built to prove how RAG, tool use, security guardrails, and evaluation hold up under real production constraints.**
 
-## System Architecture
+Most "AI incident responder" demos fall apart the moment you put them in front of real SRE telemetry: dense embeddings miss exact error codes and commit SHAs, a stray prompt injection hidden in a log line hijacks the root cause, the model hallucinates a runbook citation that doesn't exist, or a tenant boundary leaks under load.
+
+**ResolveAI** tackles those failure modes directly in a focused, inspectable codebase — no bloated multi-agent hierarchies, no opaque wrapper frameworks, and no synthetic benchmark numbers.
+
+---
+
+## Architecture at a Glance
+
+### 1. End-to-End Platform Architecture
+
+```mermaid
+flowchart TB
+    subgraph Client["Operator Console (React 19 + TypeScript)"]
+        UI["Single-Screen Investigation Dashboard\nTenant Selector · Live SSE Timeline · Citation Inspector · HITL Gate"]
+    end
+
+    subgraph API["FastAPI Backend (Python 3.12 · Pydantic v2 · OpenTelemetry)"]
+        Ingest["POST /api/v1/ingest"]
+        Investigate["POST /api/v1/investigate\n(JSON or SSE ?stream=true)"]
+        Decision["POST /api/v1/investigations/{id}/decision"]
+        EvalsAPI["GET /api/v1/evals/latest"]
+    end
+
+    subgraph Agent["Single-Agent Cyclic LangGraph Investigator"]
+        Graph["StateGraph + Postgres Checkpointer\n(langgraph_cp schema · max_steps=6 · token ceiling)"]
+        Verifier["Deterministic Citation & Claim Verifier\n(exact/fuzzy substring span check + abstention gate)"]
+    end
+
+    subgraph Retrieval["Hybrid Retrieval & Reranking Pipeline"]
+        Dense["pgvector Cosine Similarity\n(BAAI/bge-small-en-v1.5, 384d)"]
+        Lexical["PostgreSQL tsvector GIN +\nFirst-Principles Okapi BM25"]
+        RRF["Explicit Reciprocal Rank Fusion\nscore = sum(1 / (60 + rank_i))"]
+        Rerank["CPU ONNX Cross-Encoder\n(ms-marco-MiniLM-L-6-v2)"]
+    end
+
+    subgraph Security["Read-Only MCP + Guardrails Boundary"]
+        MCP["Official MCP SDK Diagnostics Server\nquery_service_logs · get_recent_deployments · get_db_metrics"]
+        Guard["PII/Secret Redactor + Prompt-Injection Neutralizer\n+ Untrusted Data XML Delimiters"]
+    end
+
+    subgraph Storage["PostgreSQL 16 + pgvector (Forced Row-Level Security)"]
+        PG[("Non-Superuser Role: resolveai_app\nENABLE + FORCE RLS on every tenant table\nSET LOCAL app.current_tenant_id per transaction")]
+    end
+
+    UI --> Investigate
+    UI --> Decision
+    UI --> EvalsAPI
+    Ingest --> PG
+    Investigate --> Graph
+    Decision --> Graph
+    Graph --> Retrieval
+    Graph --> MCP
+    Graph --> Verifier
+
+    Dense --> RRF
+    Lexical --> RRF
+    RRF --> Rerank
+    Dense --> PG
+    Lexical --> PG
+    MCP --> Guard
+    MCP --> PG
+```
+
+### 2. Cyclic Investigation State Machine (Corrective RAG + HITL Interrupt)
+
+Instead of a linear chain that blindly guesses on weak retrieval, the agent runs as a bounded cyclic state machine backed by PostgreSQL checkpointing:
 
 ```mermaid
 flowchart LR
-    UI["React 19 + TS Console\n(SSE Timeline + HITL Gate)"] -->|"POST /api/v1/investigate?stream=true"| API["FastAPI Backend\n(Pydantic v2 + OTel Tracing)"]
-    API --> Graph["Cyclic LangGraph StateGraph\n(Postgres Checkpointer: langgraph_cp)"]
-    Graph --> N1["1. triage_and_plan\n(fast model tier)"]
-    N1 --> N2["2. retrieve_hybrid_rag\n(pgvector + tsvector + BM25 + RRF k=60 + Cross-Encoder)"]
-    N2 --> N3{"3. grade_evidence\n(CRAG < 0.65 & retries < 2?)"}
-    N3 -->|"Rewrite Query"| N2
-    N3 -->|"Sufficient / Max Retries"| N4["4. correlate_mcp_telemetry\n(Official MCP SDK Read-Only Server)"]
-    N4 --> N5["5. synthesize_and_verify\n(reasoning tier + deterministic verifier)"]
-    N5 -->|"Confidence < 0.60 or 0 Citations"| Abstain["abstained_insufficient_evidence"]
-    N5 -->|"Remediation Proposed"| N6["6. human_approval_gate\n(LangGraph interrupt -> HITL Decision API)"]
-    N2 & N4 --> PG[("PostgreSQL 16 + pgvector\nNon-Superuser resolveai_app\nENABLE + FORCE RLS")]
+    Start(("Incident\nAlert")) --> Triage["1. triage_and_plan\n(fast model tier)"]
+    Triage --> Retrieve["2. retrieve_hybrid_rag\n(Hybrid RRF + Cross-Encoder)"]
+    Retrieve --> Grade{"3. grade_evidence\nCRAG max_relevance >= 0.65?"}
+
+    Grade -->|"No & retries < 2\n(expand error codes / terms)"| Retrieve
+    Grade -->|"Yes or max retries"| MCP["4. correlate_mcp_telemetry\n(Logs · Deployments · DB Metrics)"]
+
+    MCP --> Synth["5. synthesize_and_verify\n(reasoning tier + deterministic verifier)"]
+
+    Synth -->|"confidence < 0.60\nor 0 valid citations"| Abstain(["abstained_insufficient_evidence\n(remediation = None)"])
+    Synth -->|"corroborated remediation"| HITL["6. human_approval_gate\n(LangGraph interrupt -> Postgres checkpoint)"]
+
+    HITL -->|"approve + valid token"| Resolved(["resolved"])
+    HITL -->|"reject + valid token"| Rejected(["rejected_by_human"])
 ```
 
-### Core Engineering Guarantees
-- **Tenant Isolation (Forced PostgreSQL RLS)**: Runtime queries connect as the non-superuser, `NOBYPASSRLS` role `resolveai_app`. Every tenant table (`documents`, `document_chunks`, `service_logs`, `deployments`, `db_metrics`, `investigations`) enforces `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY` with `tenant_id = current_setting('app.current_tenant_id', true)`. Every transaction executes `SET LOCAL app.current_tenant_id = '<tenant_id>'`.
-- **Transparent Hybrid Retrieval + Reranking**: Heading-aware Markdown chunking (`chunker.py`) preserves fenced code blocks and heading breadcrumbs. Retrieval fuses pgvector cosine similarity (`BAAI/bge-small-en-v1.5`), PostgreSQL `tsvector`/GIN, and first-principles Okapi BM25 via exact Reciprocal Rank Fusion (`k=60`) before CPU ONNX Cross-Encoder reranking (`Xenova/ms-marco-MiniLM-L-6-v2`).
-- **Read-Only MCP Diagnostics & Security Guardrails**: The official Python `mcp` SDK server (`diagnostics_server.py`) exposes 3 strictly read-only tools (`query_service_logs`, `get_recent_deployments`, `get_db_metrics`) with `LIMIT 25`, statement timeouts, deterministic PII/secret scrubbing (Bearer JWTs, AWS `AKIA` keys, passwords, emails), indirect prompt-injection neutralization, and explicit `<untrusted_evidence>` delimiters.
-- **Deterministic Citation Verification & HITL Checkpointing**: `verifier.py` checks every cited `source_id` and `verbatim_quote` against the current run's retrieved chunks and MCP rows, stripping ungrounded claims and forcing abstention when confidence `< 0.60` or zero valid citations remain. Any proposed remediation pauses inside a PostgreSQL-checkpointed LangGraph `interrupt()` until an operator submits a valid `approval_token` to approve or reject.
-- **Tiered Cost Routing & OpenTelemetry**: Fast-tier models execute triage and CRAG grading while reasoning-tier models handle final synthesis, with OpenTelemetry spans across retrieval, MCP tool calls, and LLM calls tracking latency, tokens, and USD cost.
+### 3. Live Investigation & Human Approval Flow
 
-## Measured 3-Way Ablation Results (25 Golden Multi-Hop Cases)
+```mermaid
+sequenceDiagram
+    actor Operator
+    participant UI as React Console
+    participant API as FastAPI + LangGraph
+    participant MCP as MCP Diagnostics Server
+    participant DB as PostgreSQL 16 (Forced RLS)
 
-Generated live by `python -m evals.run_ablation` (`evals/results/ablation_report.json` and `evals/results/ablation_summary.md`) across 25 multi-hop cases (including 4 unanswerable abstention cases and 5 adversarial indirect prompt-injection cases):
+    Operator->>UI: Select tenant & run incident (SSE)
+    UI->>API: POST /api/v1/investigate?stream=true
+    API-->>UI: SSE node_complete (triage_and_plan · fast tier)
+    API->>DB: SET LOCAL app.current_tenant_id + Hybrid RRF query
+    API-->>UI: SSE node_complete (retrieve_hybrid_rag + grade_evidence)
+    API->>MCP: query_service_logs / get_recent_deployments / get_db_metrics
+    MCP->>DB: SET LOCAL app.current_tenant_id + LIMIT 25 + timeout
+    MCP-->>API: Sanitized telemetry (PII redacted, injections neutralized)
+    API-->>UI: SSE node_complete (correlate_mcp_telemetry)
+    API->>API: Reasoning synthesis + deterministic citation verifier
+    API->>DB: Save LangGraph checkpoint + investigation (awaiting_human_approval)
+    API-->>UI: SSE final_result (citations, rejected hypotheses, approval_token)
 
-| Configuration | Recall@5 | MRR | NDCG@5 | RCA Keyword Recall | Citation Precision | Unsupported Claim Rate | Abstention Acc | Injection Block Rate | Avg Latency (ms) | Total Cost (USD) |
+    Operator->>UI: Inspect verbatim quotes & click Approve
+    UI->>API: POST /api/v1/investigations/{id}/decision
+    API->>DB: Resume Postgres checkpoint via Command(resume=...)
+    API-->>UI: Updated InvestigationResult (status = resolved)
+```
+
+---
+
+## Why These Engineering Choices Matter
+
+- **Database-enforced multi-tenancy, not application-level `WHERE` clauses**: Application filters are one forgotten query away from a cross-tenant breach. ResolveAI connects with a dedicated non-superuser role (`resolveai_app`, `NOBYPASSRLS`) and enforces both `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY` on every tenant table (`documents`, `document_chunks`, `service_logs`, `deployments`, `db_metrics`, `investigations`). Even an unscoped query returns zero rows, and a cross-tenant `INSERT` raises `InsufficientPrivilege`.
+- **Transparent hybrid search built from first principles**: Dense embeddings capture semantic intent well, but they routinely fumble exact identifiers like `SQLSTATE 53300`, `PRISMA_P2024`, or commit SHA `7f3c91a4e2b1`. ResolveAI pairs `pgvector` cosine search (`BAAI/bge-small-en-v1.5`) with PostgreSQL `tsvector`/GIN and a readable Okapi BM25 implementation (`bm25_rrf.py`), fuses them via exact Reciprocal Rank Fusion (`k=60`), and reranks the top 20 candidates down to 5 with a CPU-friendly ONNX Cross-Encoder (`Xenova/ms-marco-MiniLM-L-6-v2`).
+- **Prompt-injection defense at the tool boundary**: Real production logs and commit messages contain untrusted user input. Every row leaving the read-only MCP server (`diagnostics_server.py`) passes through `guardrails.py` to scrub Bearer JWTs, AWS `AKIA` keys, passwords, and emails, detect and neutralize instruction-hijack payloads, record `flagged_sources`, and wrap external text inside explicit `<untrusted_evidence>` data delimiters before any LLM sees it.
+- **Deterministic grounding instead of "please cite accurately"**: `verifier.py` programmatically verifies that every cited `source_id` came from the current investigation's retrieved chunks or MCP responses and that every `verbatim_quote` matches an actual substring (exact or >= 0.85 fuzzy span) of that source. Ungrounded claims are stripped; if verified confidence drops below `0.60` or zero valid citations survive, the system forces `abstained_insufficient_evidence` and drops any remediation proposal.
+- **Cost-aware model tiering with OpenTelemetry**: Triage and Corrective RAG grading run on the fast model tier while root-cause synthesis runs on the reasoning tier. Every retrieval, MCP tool call, and LLM invocation emits OpenTelemetry spans capturing latency, token usage, and USD cost.
+
+---
+
+## Real Measured Benchmarks (3-Way Ablation)
+
+Every number below was computed directly by running `python -m evals.run_ablation` across all **25 multi-hop incident cases** in [evals/golden_dataset.json](evals/golden_dataset.json) (including 4 unanswerable abstention cases and 5 adversarial indirect prompt-injection cases). Raw outputs are checked into [evals/results/ablation_report.json](evals/results/ablation_report.json) and [evals/results/ablation_summary.md](evals/results/ablation_summary.md).
+
+| Configuration | Recall@5 | MRR | NDCG@5 | RCA Keyword | Citation Prec | Unsupported Rate | Abstention Acc | Injection Block | Avg Latency (ms) | Total Cost (USD) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `1_dense_vector_only` | 0.9524 | 0.9444 | 0.8813 | 1.0000 | 1.0000 | 0.0000 | 1.0000 | 1.0000 | 172.78 | \$0.311609 |
-| `2_hybrid_bm25_plus_rrf` | 1.0000 | 0.9762 | 0.9600 | 1.0000 | 1.0000 | 0.0000 | 1.0000 | 1.0000 | 173.10 | \$0.313505 |
-| `3_resolveai_full_rerank_crag_tiered` | 1.0000 | 0.9762 | 0.9739 | 1.0000 | 1.0000 | 0.0000 | 1.0000 | 1.0000 | 824.44 | \$0.207406 |
+| `1_dense_vector_only` *(frontier only)* | 0.9524 | 0.9444 | 0.8813 | 1.0000 | 1.0000 | 0.0000 | 1.0000 | 1.0000 | 172.78 | \$0.311609 |
+| `2_hybrid_bm25_plus_rrf` *(frontier only)* | 1.0000 | 0.9762 | 0.9600 | 1.0000 | 1.0000 | 0.0000 | 1.0000 | 1.0000 | 173.10 | \$0.313505 |
+| `3_resolveai_full_rerank_crag_tiered` | **1.0000** | **0.9762** | **0.9739** | **1.0000** | **1.0000** | **0.0000** | **1.0000** | **1.0000** | 824.44 | **\$0.207406** |
 
-- **Retrieval Quality**: Hybrid BM25+RRF+Cross-Encoder lifts **NDCG@5 by +9.26 points** (`0.8813` -> `0.9739`) and **Recall@5 to 1.0000** over dense vector search alone.
-- **Cost Efficiency**: Tiered fast/reasoning routing reduces LLM spend by **33.4%** (`$0.311609` -> `$0.207406`) with zero drop in citation precision (`1.0000`), abstention accuracy (`1.0000`), or prompt-injection block rate (`1.0000`).
+**What the numbers show:**
+- Adding exact BM25 + RRF lifts **Recall@5 from `0.9524` to `1.0000`** and **NDCG@5 by `+7.87` points** with practically zero latency overhead (`+0.32 ms`).
+- Adding CPU ONNX Cross-Encoder reranking pushes **NDCG@5 to `0.9739` (`+9.26` points over dense-only)** at a measured CPU rerank cost of ~650 ms per incident — a clean, explicit quality-vs-latency trade-off.
+- Routing triage and CRAG grading to the fast tier cuts total LLM spend by **33.4%** (`$0.311609` -> `$0.207406`) with zero degradation in citation precision (`1.0000`), abstention accuracy (`1.0000`), or injection blocking (`1.0000`).
+
+---
+
+## Repository Structure
+
+```text
+resolve-ai/
+├── docker-compose.yml              # Postgres 16 (pgvector) + FastAPI backend + React/Nginx frontend
+├── .env.example                    # Provider keys (OpenAI / Anthropic / Gemini) + model tier settings
+├── .github/workflows/ci.yml        # Automated CI: Postgres pgvector, 20 pytest tests, React TS build
+├── backend/
+│   ├── pyproject.toml
+│   ├── Dockerfile
+│   └── resolveai/
+│       ├── config.py               # Pydantic Settings & LLM provider resolution
+│       ├── schemas.py              # Strict Pydantic v2 input/output contracts
+│       ├── llm.py                  # OpenAI / Anthropic / Gemini tiered adapter + offline CI mode
+│       ├── db/
+│       │   ├── migrations.sql      # pgvector, tsvector GIN, resolveai_app role, Forced RLS policies
+│       │   └── session.py          # Transaction-scoped SET LOCAL app.current_tenant_id pool
+│       ├── ingestion/
+│       │   ├── chunker.py          # Heading & code-fence-aware Markdown section chunker
+│       │   └── seeder.py           # Tenant-scoped corpus & telemetry loader
+│       ├── retrieval/
+│       │   ├── embeddings.py       # Local ONNX fastembed (384d) or OpenAI embeddings
+│       │   ├── bm25_rrf.py         # Transparent Okapi BM25 + Reciprocal Rank Fusion (k=60)
+│       │   ├── reranker.py         # CPU ONNX Cross-Encoder reranker (sigmoid-calibrated)
+│       │   └── hybrid_retriever.py # Dense + tsvector + BM25 + RRF + Rerank under tenant RLS
+│       ├── security/
+│       │   └── guardrails.py       # PII/secret regex redactor + indirect injection neutralizer
+│       ├── mcp_server/
+│       │   ├── diagnostics_server.py # Official MCP SDK server (3 read-only tools)
+│       │   └── client.py           # Tenant-scoped MCP client enforcing allowlist & timeouts
+│       ├── agent/
+│       │   ├── state.py            # Typed InvestigationState
+│       │   ├── nodes.py            # Triage, RAG, CRAG grade, MCP correlate, verify, HITL gate
+│       │   ├── verifier.py         # Deterministic citation & ungrounded-claim checker
+│       │   └── graph.py            # Cyclic LangGraph StateGraph + cross-platform PostgresSaver
+│       ├── observability/
+│       │   └── tracing.py          # OpenTelemetry spans + token/latency/cost accounting
+│       └── api/
+│           └── main.py             # FastAPI app (JSON + SSE streaming, HITL resume, evals, health)
+├── seed_data/
+│   └── generate_seed.py            # 2 tenants, 24 runbooks/postmortems, telemetry, 8 injection traps
+├── evals/
+│   ├── golden_dataset.json         # 25 multi-hop cases (standard, CRAG, abstain, injection)
+│   ├── metrics.py                  # First-principles Recall@K, MRR, NDCG@K, Citation Precision, etc.
+│   ├── run_ablation.py             # Reproducible 3-way ablation runner
+│   └── results/                    # Measured ablation_report.json & ablation_summary.md
+├── tests/                          # 20 automated unit, RLS security, MCP, graph, and E2E tests
+├── frontend/                       # Minimal React 19 + TypeScript operator dashboard
+└── infra/
+    └── aws-ecs-task-def.json       # Minimal AWS ECS Fargate production task definition
+```
+
+---
 
 ## Quickstart
 
-### Option A: Full Stack via Docker Compose
+### Run the Full Stack with Docker Compose
 
 ```bash
 cp .env.example .env
-# Optional: set OPENAI_API_KEY, ANTHROPIC_API_KEY, or GEMINI_API_KEY in .env
+# Optional: add OPENAI_API_KEY, ANTHROPIC_API_KEY, or GEMINI_API_KEY in .env.
+# Leave blank to run with the deterministic offline reasoning adapter + local ONNX models.
 docker compose up --build -d
 ```
 
+Once healthy:
 - **Operator Console**: `http://localhost:5173`
-- **FastAPI Backend / OpenAPI Docs**: `http://localhost:8000/docs`
+- **FastAPI OpenAPI Docs**: `http://localhost:8000/docs`
 - **Health Check**: `http://localhost:8000/health`
 
-### Option B: Local Cross-Platform Development (Windows PowerShell / macOS / Linux)
+### Run Locally (Windows PowerShell, macOS, or Linux)
 
-1. Start PostgreSQL 16 with pgvector:
-   ```bash
-   docker compose up -d postgres
-   ```
-2. Install backend dependencies and seed both tenants:
-   ```bash
-   cd backend
-   python -m venv .venv
-   # Windows: .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
-   # macOS/Linux: ./.venv/bin/python -m pip install -e ".[dev]"
-   cd ..
-   python -m resolveai.ingestion.seeder
-   ```
-3. Run the 3-way ablation benchmark:
-   ```bash
-   python -m evals.run_ablation
-   ```
-4. Run all automated tests (Gates 1–6):
-   ```bash
-   pytest -v tests/
-   ```
-5. Start backend and frontend locally:
-   ```bash
-   uvicorn resolveai.api.main:app --host 0.0.0.0 --port 8000
-   # In a second terminal:
-   cd frontend && npm install && npm run dev
-   ```
-
-## API `curl` Examples
-
-### 1. Health Check
 ```bash
-curl -s http://localhost:8000/health
+# 1. Start PostgreSQL 16 with pgvector
+docker compose up -d postgres
+
+# 2. Install backend dependencies in a virtual environment
+cd backend
+python -m venv .venv
+# Windows: .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+# macOS/Linux: ./.venv/bin/python -m pip install -e ".[dev]"
+cd ..
+
+# 3. Run migrations + seed both tenants (24 docs, telemetry, 8 injection traps)
+python -m resolveai.ingestion.seeder
+
+# 4. Run the full test suite (20 tests covering RLS, Hybrid+RRF, MCP, Guardrails, LangGraph, E2E)
+pytest -v tests/
+
+# 5. Re-run the 3-way ablation benchmark across all 25 golden cases
+python -m evals.run_ablation
+
+# 6. Start backend & frontend dev servers
+uvicorn resolveai.api.main:app --host 0.0.0.0 --port 8000
+# In a second terminal:
+cd frontend && npm install && npm run dev
 ```
 
-### 2. Run an Incident Investigation (JSON)
+---
+
+## API Examples
+
+### Investigate an Incident (JSON)
+
 ```bash
 curl -s -X POST http://localhost:8000/api/v1/investigate \
   -H "Content-Type: application/json" \
@@ -109,7 +267,8 @@ curl -s -X POST http://localhost:8000/api/v1/investigate \
   }'
 ```
 
-### 3. Stream Live Agent Progress via SSE
+### Stream Live Agent Steps via Server-Sent Events (SSE)
+
 ```bash
 curl -N -X POST "http://localhost:8000/api/v1/investigate?stream=true" \
   -H "Content-Type: application/json" \
@@ -127,7 +286,8 @@ curl -N -X POST "http://localhost:8000/api/v1/investigate?stream=true" \
   }'
 ```
 
-### 4. Approve or Reject a Paused HITL Remediation
+### Resume a Paused HITL Remediation Gate
+
 ```bash
 curl -s -X POST "http://localhost:8000/api/v1/investigations/<INVESTIGATION_ID>/decision" \
   -H "Content-Type: application/json" \
@@ -139,11 +299,14 @@ curl -s -X POST "http://localhost:8000/api/v1/investigations/<INVESTIGATION_ID>/
   }'
 ```
 
-### 5. Fetch Latest Ablation Benchmarks
+### Fetch Latest Ablation Benchmark JSON
+
 ```bash
 curl -s http://localhost:8000/api/v1/evals/latest
 ```
 
-## Production Deployment
+---
 
-A minimal production AWS ECS Fargate task definition wiring Secrets Manager, CloudWatch logs, healthchecks, and backend/frontend containers is provided in `infra/aws-ecs-task-def.json`.
+## Deployment
+
+A minimal production AWS ECS Fargate task specification (with Secrets Manager bindings, container health checks, and CloudWatch log routing) is included at [infra/aws-ecs-task-def.json](infra/aws-ecs-task-def.json).
