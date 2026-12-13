@@ -1,0 +1,66 @@
+name: ResolveAI CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: resolveai_admin
+          POSTGRES_PASSWORD: resolveai_admin_pass
+          POSTGRES_DB: resolveai
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd="pg_isready -U resolveai_admin -d resolveai"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e "./backend[dev]"
+
+      - name: Run migrations, seed multi-tenant corpus, and run all 20 tests (Gates 1-6)
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend:${{ github.workspace }}
+          DATABASE_URL: postgresql://resolveai_app:resolveai_app_pass@localhost:5433/resolveai
+          ADMIN_DATABASE_URL: postgresql://resolveai_admin:resolveai_admin_pass@localhost:5433/resolveai
+        run: |
+          python -m resolveai.ingestion.seeder
+          pytest -v tests/
+
+  frontend-build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install and build React + TypeScript console
+        run: |
+          npm ci
+          npm run build

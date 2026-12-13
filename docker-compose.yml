@@ -1,0 +1,63 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: resolveai-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_ADMIN_USER:-resolveai_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:-resolveai_admin_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-resolveai}
+    ports:
+      - "${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - resolveai_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_ADMIN_USER:-resolveai_admin} -d ${POSTGRES_DB:-resolveai}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 5s
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: resolveai-backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_APP_USER:-resolveai_app}:${POSTGRES_APP_PASSWORD:-resolveai_app_pass}@postgres:5432/${POSTGRES_DB:-resolveai}
+      ADMIN_DATABASE_URL: postgresql://${POSTGRES_ADMIN_USER:-resolveai_admin}:${POSTGRES_ADMIN_PASSWORD:-resolveai_admin_pass}@postgres:5432/${POSTGRES_DB:-resolveai}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      LLM_PROVIDER: ${LLM_PROVIDER:-auto}
+      FAST_MODEL: ${FAST_MODEL:-gpt-4o-mini}
+      REASONING_MODEL: ${REASONING_MODEL:-gpt-4o}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-local}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-BAAI/bge-small-en-v1.5}
+      RERANKER_PROVIDER: ${RERANKER_PROVIDER:-local}
+      RERANKER_MODEL: ${RERANKER_MODEL:-Xenova/ms-marco-MiniLM-L-6-v2}
+      OTEL_SERVICE_NAME: resolveai-backend
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: resolveai-frontend
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "5173:80"
+
+volumes:
+  resolveai_pgdata:

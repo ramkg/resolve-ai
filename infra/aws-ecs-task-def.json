@@ -1,0 +1,86 @@
+{
+  "family": "resolveai-platform",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "2048",
+  "memory": "4096",
+  "executionRoleArn": "arn:aws:iam::ACCOUNT_ID:role/ecsTaskExecutionRole",
+  "taskRoleArn": "arn:aws:iam::ACCOUNT_ID:role/resolveai-task-role",
+  "containerDefinitions": [
+    {
+      "name": "resolveai-backend",
+      "image": "ACCOUNT_ID.dkr.ecr.us-east-1.amazonaws.com/resolveai-backend:latest",
+      "essential": true,
+      "portMappings": [
+        {
+          "containerPort": 8000,
+          "protocol": "tcp"
+        }
+      ],
+      "environment": [
+        { "name": "LLM_PROVIDER", "value": "auto" },
+        { "name": "FAST_MODEL", "value": "gpt-4o-mini" },
+        { "name": "REASONING_MODEL", "value": "gpt-4o" },
+        { "name": "EMBEDDING_PROVIDER", "value": "local" },
+        { "name": "EMBEDDING_MODEL", "value": "BAAI/bge-small-en-v1.5" },
+        { "name": "RERANKER_PROVIDER", "value": "local" },
+        { "name": "RERANKER_MODEL", "value": "Xenova/ms-marco-MiniLM-L-6-v2" },
+        { "name": "OTEL_SERVICE_NAME", "value": "resolveai-backend" }
+      ],
+      "secrets": [
+        {
+          "name": "DATABASE_URL",
+          "valueFrom": "arn:aws:secretsmanager:us-east-1:ACCOUNT_ID:secret:resolveai/database-app-url"
+        },
+        {
+          "name": "ADMIN_DATABASE_URL",
+          "valueFrom": "arn:aws:secretsmanager:us-east-1:ACCOUNT_ID:secret:resolveai/database-admin-url"
+        },
+        {
+          "name": "OPENAI_API_KEY",
+          "valueFrom": "arn:aws:secretsmanager:us-east-1:ACCOUNT_ID:secret:resolveai/openai-api-key"
+        }
+      ],
+      "healthCheck": {
+        "command": ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"],
+        "interval": 30,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 45
+      },
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/resolveai-backend",
+          "awslogs-region": "us-east-1",
+          "awslogs-stream-prefix": "backend"
+        }
+      }
+    },
+    {
+      "name": "resolveai-frontend",
+      "image": "ACCOUNT_ID.dkr.ecr.us-east-1.amazonaws.com/resolveai-frontend:latest",
+      "essential": true,
+      "portMappings": [
+        {
+          "containerPort": 80,
+          "protocol": "tcp"
+        }
+      ],
+      "dependsOn": [
+        {
+          "containerName": "resolveai-backend",
+          "condition": "HEALTHY"
+        }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/resolveai-frontend",
+          "awslogs-region": "us-east-1",
+          "awslogs-stream-prefix": "frontend"
+        }
+      }
+    }
+  ]
+}
