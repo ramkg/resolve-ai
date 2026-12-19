@@ -315,5 +315,5 @@ A minimal production AWS ECS Fargate task specification (with Secrets Manager bi
 **Ramkumar Gupta** — Lead Software Engineer at Chargebee (ex-7-Eleven Global Solution Centre)
 - Portfolio: [https://www.ramkg.dev/](https://www.ramkg.dev/)
 - LinkedIn: [https://www.linkedin.com/in/ramkumar-gupta/](https://www.linkedin.com/in/ramkumar-gupta/)
-- GitHub: [https://github.com/Ram786](https://github.com/Ram786)
-- Related Systems Work: [ts-agent-eval-bench — Distributed-Systems AI Agent Benchmark & Docker Harness](https://github.com/Ram786/ts-agent-eval-bench)
+- GitHub: [https://github.com/ramkg](https://github.com/ramkg)
+- Related Systems Work: [ts-agent-eval-bench — Distributed-Systems AI Agent Benchmark & Docker Harness](https://github.com/ramkg/ts-agent-eval-bench)
