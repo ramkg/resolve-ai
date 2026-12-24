@@ -1,10 +1,14 @@
 # ResolveAI
 
-**An evidence-grounded incident investigation platform built to prove how RAG, tool use, security guardrails, and evaluation hold up under real production constraints.**
+ResolveAI investigates service incidents using logs, deployment history and runbooks. It checks citations before proposing a fix and pauses for human review before remediation.
 
-Most "AI incident responder" demos fall apart the moment you put them in front of real SRE telemetry: dense embeddings miss exact error codes and commit SHAs, a stray prompt injection hidden in a log line hijacks the root cause, the model hallucinates a runbook citation that doesn't exist, or a tenant boundary leaks under load.
+**[Try the interactive replay](https://resolveai-ramkg.vernalepoch5.chatgpt.site/)** · [Watch the 90-second walkthrough](https://resolveai-ramkg.vernalepoch5.chatgpt.site/walkthrough.mp4) · [Run locally](#quickstart)
 
-**ResolveAI** tackles those failure modes directly in a focused, inspectable codebase — no bloated multi-agent hierarchies, no opaque wrapper frameworks, and no synthetic benchmark numbers.
+### Why did checkout start returning 503s?
+
+Follow the five-step trace from the alert to a suspected PostgreSQL connection limit. At **Decision**, switch to **Missing evidence**. The same alert remains, but the agent can no longer support a diagnosis or recommend a rollback.
+
+The replay and silent video use a scripted, synthetic incident. They make no model calls and have no access to production systems. To run the investigation pipeline with your own configuration, use the local setup below.
 
 ---
 
@@ -128,20 +132,25 @@ sequenceDiagram
 
 ---
 
-## Real Measured Benchmarks (3-Way Ablation)
+## Evaluation on 25 incidents
 
-Every number below was computed directly by running `python -m evals.run_ablation` across all **25 multi-hop incident cases** in [evals/golden_dataset.json](evals/golden_dataset.json) (including 4 unanswerable abstention cases and 5 adversarial indirect prompt-injection cases). Raw outputs are checked into [evals/results/ablation_report.json](evals/results/ablation_report.json) and [evals/results/ablation_summary.md](evals/results/ablation_summary.md).
+[The evaluation runner](evals/run_ablation.py) compares three configurations on [25 multi-hop cases](evals/golden_dataset.json), including four with insufficient evidence and five with indirect prompt injection. See the [per-case results](evals/results/ablation_report.json) and [summary](evals/results/ablation_summary.md).
 
-| Configuration | Recall@5 | MRR | NDCG@5 | RCA Keyword | Citation Prec | Unsupported Rate | Abstention Acc | Injection Block | Avg Latency (ms) | Total Cost (USD) |
+- **Offline testing.** With no provider key, the deterministic reasoning adapter and local retrieval models let you exercise the pipeline.
+- **Live models.** Routing labels describe the intended configuration. The summary table does not establish which live provider and model version handled each request. Record these when comparing live runs.
+- **Estimated cost.** The report records `total_estimated_cost_usd` for each 25-case run. Actual provider charges may differ.
+
+| Configuration | Recall@5 | MRR | NDCG@5 | RCA Keyword | Citation Prec | Unsupported Rate | Abstention Acc | Injection Block | Avg Latency (ms) | Estimated Cost (USD) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `1_dense_vector_only` *(frontier only)* | 0.9524 | 0.9444 | 0.8813 | 1.0000 | 1.0000 | 0.0000 | 1.0000 | 1.0000 | 172.78 | \$0.311609 |
 | `2_hybrid_bm25_plus_rrf` *(frontier only)* | 1.0000 | 0.9762 | 0.9600 | 1.0000 | 1.0000 | 0.0000 | 1.0000 | 1.0000 | 173.10 | \$0.313505 |
 | `3_resolveai_full_rerank_crag_tiered` | **1.0000** | **0.9762** | **0.9739** | **1.0000** | **1.0000** | **0.0000** | **1.0000** | **1.0000** | 824.44 | **\$0.207406** |
 
-**What the numbers show:**
-- Adding exact BM25 + RRF lifts **Recall@5 from `0.9524` to `1.0000`** and **NDCG@5 by `+7.87` points** with practically zero latency overhead (`+0.32 ms`).
-- Adding CPU ONNX Cross-Encoder reranking pushes **NDCG@5 to `0.9739` (`+9.26` points over dense-only)** at a measured CPU rerank cost of ~650 ms per incident — a clean, explicit quality-vs-latency trade-off.
-- Routing triage and CRAG grading to the fast tier cuts total LLM spend by **33.4%** (`$0.311609` -> `$0.207406`) with zero degradation in citation precision (`1.0000`), abstention accuracy (`1.0000`), or injection blocking (`1.0000`).
+**How to read the results**
+
+Hybrid search improved Recall@5 from 0.9524 to 1.0000 on this dataset. The full pipeline improved NDCG@5 from 0.9600 to 0.9739 over hybrid search, while mean latency rose from 173 ms to 824 ms. The full pipeline changes reranking, corrective retrieval and model routing together, so the comparison cannot isolate the effect of any one change.
+
+The full pipeline’s estimated cost was 33.4% lower than the dense-only configuration. Perfect scores on the four abstention cases and five injection cases apply only to this test set.
 
 ---
 
